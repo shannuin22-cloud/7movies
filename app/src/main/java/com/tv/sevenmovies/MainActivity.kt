@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -43,6 +44,22 @@ class MainActivity : AppCompatActivity() {
                     val url = request?.url?.toString() ?: return false
                     return !(url.contains("7movies") || url.startsWith("https://"))
                 }
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    view?.evaluateJavascript("""
+                        (function() {
+                            function unmuteAll() {
+                                document.querySelectorAll("video").forEach(function(v) {
+                                    v.muted = false;
+                                    v.volume = 1.0;
+                                });
+                            }
+                            unmuteAll();
+                            document.addEventListener("play", unmuteAll, true);
+                            setInterval(unmuteAll, 1500);
+                        })();
+                    """.trimIndent(), null)
+                }
             }
 
             webView.webChromeClient = object : WebChromeClient() {
@@ -72,6 +89,53 @@ class MainActivity : AppCompatActivity() {
             tv.text = "Startup error: ${e.message}"
             rootLayout.addView(tv, FrameLayout.LayoutParams(-1, -1))
         }
+    }
+
+    private fun runVideoJs(js: String) {
+        if (!::webView.isInitialized) return
+        webView.evaluateJavascript("(function(){ var v = document.querySelector(\"video\"); if (v) { $js } })();", null)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    runVideoJs("v.muted = false; v.volume = 1.0; if (v.paused) v.play(); else v.pause();")
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    runVideoJs("v.currentTime = Math.min(v.duration || v.currentTime + 10, v.currentTime + 10);")
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    runVideoJs("v.currentTime = Math.max(0, v.currentTime - 10);")
+                    return true
+                }
+                KeyEvent.KEYCODE_MUTE -> {
+                    runVideoJs("v.muted = !v.muted;")
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (customView != null) {
+                        runVideoJs("v.muted = false; v.volume = 1.0; if (v.paused) v.play(); else v.pause();")
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (customView != null) {
+                        runVideoJs("v.currentTime = Math.min(v.duration || v.currentTime + 10, v.currentTime + 10);")
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (customView != null) {
+                        runVideoJs("v.currentTime = Math.max(0, v.currentTime - 10);")
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
