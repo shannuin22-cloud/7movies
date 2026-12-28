@@ -6,6 +6,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
@@ -13,12 +14,14 @@ import android.view.MotionEvent
 import android.view.View
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import java.io.ByteArrayInputStream
 
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
@@ -34,56 +37,168 @@ class MainActivity : AppCompatActivity() {
     private val hideOverlaysRunnable = Runnable {
         cursorMode = false
         updateCursorPosition()
-        setPageHudVisible(false)
+        setIdleHudHidden(true)
     }
 
-    private val cleanPlayerJs = """
+    private val blockedAdHosts = listOf(
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.",
+        "popads.net",
+        "popcash.net",
+        "propellerads.com",
+        "juicyads.com",
+        "exoclick.com",
+        "trafficjunky.com",
+        "hilltopads.com",
+        "adsterra.com",
+        "taboola.com",
+        "outbrain.com",
+        "revcontent.com",
+        "mgid.com",
+        "zedo.com",
+        "scorecardresearch.com"
+    )
+
+    private val playbackWatchJs = """
         (function() {
-            const styleId = 'tv-clean-player-style';
+            if (!window.__tvNoPopupHooked) {
+                window.__tvNoPopupHooked = true;
+                window.open = function() { return null; };
+            }
+
+            const styleId = 'tv-playback-state-style';
             if (!document.getElementById(styleId)) {
                 const style = document.createElement('style');
                 style.id = styleId;
                 style.textContent = `
-                    [class*="embed" i], [id*="embed" i],
-                    [class*="server" i], [id*="server" i],
-                    [class*="rigel" i], [id*="rigel" i],
-                    header, nav, .navbar, .topbar, .ads, [class*="banner" i] {
+                    [class*="ad-slot" i], [id*="ad-slot" i],
+                    [class*="ad-container" i], [id*="ad-container" i],
+                    [class*="popunder" i], [id*="popunder" i],
+                    [class*="preroll" i], [id*="preroll" i],
+                    iframe[src*="ads" i], iframe[src*="pop" i], iframe[src*="doubleclick" i] {
                         display: none !important;
                         visibility: hidden !important;
                         opacity: 0 !important;
                         pointer-events: none !important;
                     }
-                    html, body {
-                        background: #000 !important;
-                        margin: 0 !important;
-                        padding: 0 !important;
+                    html[data-tv-playing="1"] header,
+                    html[data-tv-playing="1"] nav,
+                    html[data-tv-playing="1"] .navbar,
+                    html[data-tv-playing="1"] .topbar,
+                    html[data-tv-playing="1"] [class*="embed" i]:not(:has(input[type="search"])),
+                    html[data-tv-playing="1"] [id*="embed" i]:not(:has(input[type="search"])),
+                    html[data-tv-playing="1"] [class*="rigel" i],
+                    html[data-tv-playing="1"] [id*="rigel" i],
+                    html[data-tv-playing="1"] .ads,
+                    html[data-tv-playing="1"] [class*="banner" i] {
+                        display: none !important;
+                        visibility: hidden !important;
+                        opacity: 0 !important;
+                        pointer-events: none !important;
+                    }
+                    html[data-tv-playing="1"].tv-idle-hud [class*="controls" i],
+                    html[data-tv-playing="1"].tv-idle-hud [class*="overlay" i]:not(video),
+                    html[data-tv-playing="1"].tv-idle-hud [class*="toolbar" i] {
+                        opacity: 0 !important;
+                        pointer-events: none !important;
+                        transition: opacity 0.2s ease;
                     }
                 `;
                 (document.head || document.documentElement).appendChild(style);
             }
 
-            function hideFloatingBars() {
+            function enableSiteAdOffToggle() {
+                if (window.__tvSiteAdToggleClicked) return;
+                const candidates = Array.from(document.querySelectorAll('button, input[type="checkbox"], [role="switch"], label, a, span'));
+                for (const el of candidates) {
+                    const meta = (
+                        (el.textContent || '') + ' ' +
+                        (el.getAttribute('aria-label') || '') + ' ' +
+                        (el.getAttribute('title') || '') + ' ' +
+                        (el.id || '') + ' ' +
+                        (el.className || '')
+                    ).toLowerCase();
+                    const matchesAdToggle =
+                        meta.includes('no ads') ||
+                        meta.includes('ad free') ||
+                        meta.includes('ad-free') ||
+                        meta.includes('ads off') ||
+                        meta.includes('turn off ads') ||
+                        meta.includes('disable ads') ||
+                        meta.includes('adblock') ||
+                        meta.includes('ad-block');
+                    if (!matchesAdToggle) continue;
+
+                    if (el.tagName === 'INPUT' && el.type === 'checkbox') {
+                        if (!el.checked) {
+                            el.click();
+                            window.__tvSiteAdToggleClicked = true;
+                            break;
+                        }
+                    } else {
+                        const pressed = el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true';
+                        if (!pressed) {
+                            el.click();
+                            window.__tvSiteAdToggleClicked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            function syncPlaybackState() {
+                enableSiteAdOffToggle();
+
+                const videos = Array.from(document.querySelectorAll('video'));
+                const isPlaying = videos.some(v => !v.paused && !v.ended && v.readyState > 2);
+                const root = document.documentElement;
+                if (isPlaying) {
+                    root.setAttribute('data-tv-playing', '1');
+                } else {
+                    root.removeAttribute('data-tv-playing');
+                    root.classList.remove('tv-idle-hud');
+                }
+
+                videos.forEach(v => {
+                    if (!v.paused && !v.ended) {
+                        v.muted = false;
+                        v.volume = 1.0;
+                    }
+                });
+
                 document.querySelectorAll('button, select, div, span').forEach(el => {
+                    if (el.querySelector('input[type="search"], input[name*="search" i]')) return;
                     const txt = (el.textContent || '').trim().toLowerCase();
                     const rect = el.getBoundingClientRect();
                     const nearTop = rect.top >= 0 && rect.top < 140 && rect.height < 90;
                     if (nearTop && (txt.includes('embed') || txt.includes('rigel') || txt.includes('direct'))) {
-                        el.style.setProperty('display', 'none', 'important');
+                        if (isPlaying) {
+                            el.style.setProperty('display', 'none', 'important');
+                        } else {
+                            el.style.removeProperty('display');
+                        }
                     }
-                });
-                document.querySelectorAll('video').forEach(v => {
-                    v.muted = false;
-                    v.volume = 1.0;
                 });
             }
 
-            hideFloatingBars();
-            document.addEventListener('play', hideFloatingBars, true);
-            if (!window.__tvCleanInterval) {
-                window.__tvCleanInterval = setInterval(hideFloatingBars, 1500);
+            if (!window.__tvPlaybackHooked) {
+                window.__tvPlaybackHooked = true;
+                ['play', 'playing', 'pause', 'ended', 'emptied', 'loadeddata'].forEach(ev => {
+                    document.addEventListener(ev, syncPlaybackState, true);
+                });
+                window.__tvPlaybackTimer = setInterval(syncPlaybackState, 600);
             }
+            syncPlaybackState();
         })();
     """.trimIndent()
+
+    private fun isAdRequest(url: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.contains("7movies")) return false
+        return blockedAdHosts.any { lower.contains(it) }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,20 +217,40 @@ class MainActivity : AppCompatActivity() {
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.setSupportMultipleWindows(false)
+            settings.javaScriptCanOpenWindowsAutomatically = false
 
             webView.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val url = request?.url?.toString() ?: return false
+                    if (isAdRequest(url)) return true
                     return !(url.contains("7movies") || url.startsWith("https://"))
+                }
+
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val url = request?.url?.toString() ?: return null
+                    if (isAdRequest(url)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return super.shouldInterceptRequest(view, request)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    view?.evaluateJavascript(cleanPlayerJs, null)
+                    view?.evaluateJavascript(playbackWatchJs, null)
                 }
             }
 
             webView.webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    return false
+                }
+
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (customView != null) {
                         callback?.onCustomViewHidden()
@@ -125,7 +260,7 @@ class MainActivity : AppCompatActivity() {
                     customViewCallback = callback
                     webView.visibility = View.GONE
                     rootLayout.addView(view, FrameLayout.LayoutParams(-1, -1))
-                    webView.evaluateJavascript(cleanPlayerJs, null)
+                    webView.evaluateJavascript(playbackWatchJs, null)
                     bringCursorToFront()
                 }
 
@@ -135,6 +270,7 @@ class MainActivity : AppCompatActivity() {
                     customViewCallback?.onCustomViewHidden()
                     customViewCallback = null
                     webView.visibility = View.VISIBLE
+                    webView.evaluateJavascript(playbackWatchJs, null)
                     bringCursorToFront()
                 }
             }
@@ -163,60 +299,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setPageHudVisible(visible: Boolean) {
+    private fun setIdleHudHidden(hidden: Boolean) {
         if (!::webView.isInitialized) return
-        val js = if (visible) {
-            """
-            (function() {
-                window.dispatchEvent(new MouseEvent('mousemove', {bubbles: true}));
-                document.querySelectorAll('video').forEach(v => v.dispatchEvent(new Event('mousemove')));
-            })();
-            """.trimIndent()
+        val js = if (hidden) {
+            "document.documentElement.classList.add('tv-idle-hud');"
         } else {
-            """
-            (function() {
-                document.querySelectorAll('video').forEach(v => {
-                    v.controls = false;
-                });
-                const sId = 'tv-idle-hide-hud';
-                let s = document.getElementById(sId);
-                if (!s) {
-                    s = document.createElement('style');
-                    s.id = sId;
-                    s.textContent = `
-                        [class*="controls" i], [class*="overlay" i]:not(video),
-                        [class*="toolbar" i], [class*="topbar" i] {
-                            opacity: 0 !important;
-                            pointer-events: none !important;
-                            transition: opacity 0.2s ease;
-                        }
-                    `;
-                    (document.head || document.documentElement).appendChild(s);
-                }
-            })();
-            """.trimIndent()
+            "document.documentElement.classList.remove('tv-idle-hud'); window.dispatchEvent(new MouseEvent('mousemove', {bubbles: true}));"
         }
         webView.evaluateJavascript(js, null)
     }
 
-    private fun clearIdleHudHide() {
-        if (!::webView.isInitialized) return
-        webView.evaluateJavascript(
-            """
-            (function() {
-                const s = document.getElementById('tv-idle-hide-hud');
-                if (s) s.remove();
-            })();
-            """.trimIndent(),
-            null
-        )
-    }
-
     private fun resetIdleTimer() {
         cursorMode = true
-        clearIdleHudHide()
         updateCursorPosition()
-        setPageHudVisible(true)
+        setIdleHudHidden(false)
         uiHandler.removeCallbacks(hideOverlaysRunnable)
         uiHandler.postDelayed(hideOverlaysRunnable, 2000L)
     }
@@ -275,7 +371,7 @@ class MainActivity : AppCompatActivity() {
                         uiHandler.removeCallbacks(hideOverlaysRunnable)
                         cursorMode = false
                         updateCursorPosition()
-                        setPageHudVisible(false)
+                        setIdleHudHidden(true)
                     } else {
                         resetIdleTimer()
                     }
